@@ -17,12 +17,26 @@
 #include "nigiri/rt/gtfsrt_alert.h"
 #include "nigiri/rt/gtfsrt_resolve_run.h"
 #include "nigiri/rt/run.h"
+#include "nigiri/timetable.h"
 #include "nigiri/types.h"
 
 namespace gtfsrt = transit_realtime;
 namespace protob = google::protobuf;
 
 namespace nigiri::rt {
+
+namespace {
+
+bool gtfs_route_id_resolves(timetable const& tt,
+                            source_idx_t const src,
+                            std::string_view const route_id) {
+  if (route_id.empty()) {
+    return false;
+  }
+  return tt.route_ids_[src].ids_.find(route_id).has_value();
+}
+
+}  // namespace
 
 std::ostream& operator<<(std::ostream& out, statistics const& s) {
   auto first = true;
@@ -96,6 +110,8 @@ std::ostream& operator<<(std::ostream& out, statistics const& s) {
   print_if_no_empty("trip_update_without_trip", s.trip_update_without_trip_,
                     true);
   print_if_no_empty("trip_resolve_error", s.trip_resolve_error_, true);
+  print_if_no_empty("trip_update_ignored_unbound",
+                    s.trip_update_ignored_unbound_, true);
   print_if_no_empty("unsupported_schedule_relationship",
                     s.unsupported_schedule_relationship_, true);
 
@@ -605,7 +621,8 @@ statistics gtfsrt_update_msg(timetable const& tt,
                              source_idx_t const src,
                              std::string_view tag,
                              gtfsrt::FeedMessage const& msg,
-                             bool const use_vehicle_position) {
+                             bool const use_vehicle_position,
+                             gtfsrt_update_options const& options) {
   auto span = get_otel_tracer()->StartSpan("gtfsrt_update_msg", {{"tag", tag}});
   auto scope = opentelemetry::trace::Scope{span};
 
@@ -764,6 +781,19 @@ statistics gtfsrt_update_msg(timetable const& tt,
       });
 
       if (added) {
+        if (options.ignore_unbound_trip_updates_) {
+          auto const route_sv = td.has_route_id()
+                                    ? std::string_view{td.route_id()}
+                                    : std::string_view{};
+          if (!gtfs_route_id_resolves(tt, src, route_sv)) {
+            log(log_lvl::debug, "rt.gtfs.unsupported",
+                "ignoring ADDED/NEW trip update (ignore_unbound_trip_updates: "
+                "missing or unknown route_id) (tag={}, entity.id={})",
+                tag, entity.id());
+            ++stats.trip_update_ignored_unbound_;
+            continue;
+          }
+        }
         utl::verify(!is_resolved_static,
                     "NEW/ADDED trip is required to have a new trip_id");
         auto r = rt::run{};
@@ -776,6 +806,14 @@ statistics gtfsrt_update_msg(timetable const& tt,
       }
 
       if (!is_resolved_static) {
+        if (options.ignore_unbound_trip_updates_) {
+          log(log_lvl::debug, "rt.gtfs.resolve",
+              "ignoring trip update (ignore_unbound_trip_updates: no static "
+              "trip) (tag={}, entity.id={})",
+              tag, entity.id());
+          ++stats.trip_update_ignored_unbound_;
+          continue;
+        }
         log(log_lvl::debug, "rt.gtfs.resolve", "could not resolve (tag={}) {}",
             tag, remove_nl(td.DebugString()));
         span->AddEvent(
@@ -815,7 +853,8 @@ statistics gtfsrt_update_buf(timetable const& tt,
                              std::string_view tag,
                              std::string_view protobuf,
                              gtfsrt::FeedMessage& msg,
-                             bool const use_vehicle_position) {
+                             bool const use_vehicle_position,
+                             gtfsrt_update_options const& options) {
   msg.Clear();
 
   auto const success =
@@ -827,7 +866,8 @@ statistics gtfsrt_update_buf(timetable const& tt,
     return {.parser_error_ = true};
   }
 
-  return gtfsrt_update_msg(tt, rtt, src, tag, msg, use_vehicle_position);
+  return gtfsrt_update_msg(tt, rtt, src, tag, msg, use_vehicle_position,
+                           options);
 }
 
 statistics gtfsrt_update_buf(timetable const& tt,
@@ -835,10 +875,11 @@ statistics gtfsrt_update_buf(timetable const& tt,
                              source_idx_t const src,
                              std::string_view tag,
                              std::string_view protobuf,
-                             bool const use_vehicle_position) {
+                             bool const use_vehicle_position,
+                             gtfsrt_update_options const& options) {
   auto msg = gtfsrt::FeedMessage{};
   return gtfsrt_update_buf(tt, rtt, src, tag, protobuf, msg,
-                           use_vehicle_position);
+                           use_vehicle_position, options);
 }
 
 }  // namespace nigiri::rt
